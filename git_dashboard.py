@@ -2,20 +2,27 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, QRunnable, QSettings, Qt, QThreadPool, Signal, Slot, QUrl
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None
+
+from PySide6.QtCore import QObject, QTimer, QRunnable, QSettings, Qt, QThreadPool, Signal, Slot, QUrl
+from PySide6.QtGui import QAction, QBrush, QColor, QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
     QCheckBox,
     QFileDialog,
     QHBoxLayout,
+    QLineEdit,
     QHeaderView,
     QLabel,
     QMainWindow,
@@ -31,6 +38,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+BACKFILL_MENU_FIRST = ("install", "init", "on", "off")
 
 APP_NAME = "Git Project Dashboard"
 ORG_NAME = "Focsd"
@@ -74,6 +83,8 @@ class RepoInfo:
     last_commit: str = ""
     last_commit_date: str = ""
     stash_count: int = 0
+    backfill: str = ""
+    backfill_detail: str = ""
     error: str = ""
 
     @property
@@ -105,6 +116,37 @@ class RepoInfo:
         if self.behind:
             bits.append(f"↓{self.behind}")
         return " ".join(bits)
+
+
+def detect_backfill(repo: Path) -> tuple[str, str]:
+    """Look for backfill installation artifacts: .agents/backfill.toml and the per-agent log folders."""
+    config = repo / ".agents" / "backfill.toml"
+    claude_dir, codex_dir = ".claude-logs", ".codex-logs"
+    enabled = True
+    if config.is_file() and tomllib:
+        try:
+            data = tomllib.loads(config.read_text(encoding="utf-8", errors="replace"))
+            enabled = bool(data.get("enabled", True))
+            logs = data.get("logs", {})
+            claude_dir = logs.get("claude_dir", claude_dir)
+            codex_dir = logs.get("codex_dir", codex_dir)
+        except Exception:
+            pass
+    found = []
+    if config.is_file():
+        found.append(str(config.relative_to(repo)))
+    for d in (claude_dir, codex_dir):
+        if (repo / d).is_dir():
+            found.append(d + "/")
+    if not found:
+        return "Not installed", ""
+    if config.is_file() and not enabled:
+        return "Disabled", ", ".join(found)
+    if config.is_file() and len(found) > 1:
+        return "Installed", ", ".join(found)
+    if config.is_file():
+        return "Configured", ", ".join(found)
+    return "Logs only", ", ".join(found)
 
 
 def inspect_repo(repo: Path, fetch: bool = False) -> RepoInfo:
@@ -172,6 +214,7 @@ def inspect_repo(repo: Path, fetch: bool = False) -> RepoInfo:
 
     _, stashes, _ = run_git(repo, ["stash", "list"])
     info.stash_count = len(stashes.splitlines()) if stashes else 0
+    info.backfill, info.backfill_detail = detect_backfill(repo)
     return info
 
 
@@ -214,6 +257,7 @@ class WorkerSignals(QObject):
     message = Signal(str)
     progress = Signal(int, int)
     finished = Signal()
+    done = Signal(object)  # carries the repo; connect to bound methods so slots run on the GUI thread
 
 
 class ScanWorker(QRunnable):
@@ -236,6 +280,19 @@ class ScanWorker(QRunnable):
         self.signals.finished.emit()
 
 
+class InspectWorker(QRunnable):
+    def __init__(self, repo: Path, fetch: bool = False):
+        super().__init__()
+        self.repo = repo
+        self.fetch = fetch
+        self.signals = WorkerSignals()
+
+    @Slot()
+    def run(self):
+        self.signals.result.emit(inspect_repo(self.repo, fetch=self.fetch))
+        self.signals.done.emit(self.repo)
+
+
 class CommandWorker(QRunnable):
     def __init__(self, repo: Path, args: list[str], label: str, timeout: int = 120):
         super().__init__()
@@ -250,7 +307,41 @@ class CommandWorker(QRunnable):
         self.signals.message.emit(f"{self.label}: {self.repo.name}")
         code, out, err = run_git(self.repo, self.args, timeout=self.timeout)
         self.signals.result.emit((self.repo, self.args, code, out, err))
-        self.signals.finished.emit()
+        self.signals.done.emit(self.repo)
+
+
+class ShellWorker(QRunnable):
+    def __init__(self, repo: Path, command: str, timeout: int = 300):
+        super().__init__()
+        self.repo = repo
+        self.command = command
+        self.timeout = timeout
+        self.signals = WorkerSignals()
+
+    @Slot()
+    def run(self):
+        self.signals.message.emit(f"Running in {self.repo.name}…")
+        try:
+            p = subprocess.run(
+                self.command,
+                shell=True,
+                cwd=str(self.repo),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                timeout=self.timeout,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            code, out, err = p.returncode, p.stdout.strip(), p.stderr.strip()
+        except subprocess.TimeoutExpired:
+            code, out, err = 124, "", f"command timed out after {self.timeout}s"
+        except Exception as e:
+            code, out, err = 1, "", str(e)
+        self.signals.result.emit((self.repo, self.command, code, out, err))
+        self.signals.done.emit(self.repo)
 
 
 class GitDashboard(QMainWindow):
@@ -263,7 +354,8 @@ class GitDashboard(QMainWindow):
     COL_REMOTE = 6
     COL_LAST = 7
     COL_STASH = 8
-    COL_PATH = 9
+    COL_BACKFILL = 9
+    COL_PATH = 10
 
     def __init__(self):
         super().__init__()
@@ -273,6 +365,12 @@ class GitDashboard(QMainWindow):
         self.pool = QThreadPool.globalInstance()
         self.repo_infos: dict[str, RepoInfo] = {}
         self.pending_commands = 0
+        self.busy: dict[str, int] = {}
+        self.spinner_frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        self.spinner_index = 0
+        self.spinner_timer = QTimer(self)
+        self.spinner_timer.setInterval(90)
+        self.spinner_timer.timeout.connect(self._tick_spinner)
         self._build_ui()
         self._restore()
 
@@ -336,10 +434,22 @@ class GitDashboard(QMainWindow):
         actions.addStretch()
         outer.addLayout(actions)
 
+        cmd_row = QHBoxLayout()
+        cmd_row.addWidget(QLabel("Console command:"))
+        self.cmd_input = QLineEdit()
+        self.cmd_input.setPlaceholderText("Shell command to run in each checked repository, e.g. git log -1 --oneline")
+        self.cmd_input.returnPressed.connect(self.run_command_selected)
+        cmd_row.addWidget(self.cmd_input, 1)
+        self.run_btn = QPushButton("Run on selected")
+        self.run_btn.clicked.connect(self.run_command_selected)
+        self.run_btn.setToolTip("Runs the command with each checked repository as the working directory; output appears in the log below.")
+        cmd_row.addWidget(self.run_btn)
+        outer.addLayout(cmd_row)
+
         splitter = QSplitter(Qt.Vertical)
-        self.table = QTableWidget(0, 10)
+        self.table = QTableWidget(0, 11)
         self.table.setHorizontalHeaderLabels([
-            "Use", "Repository", "Branch", "Working tree", "Sync", "Upstream", "Origin / remote", "Last commit", "Stashes", "Path"
+            "Use", "Repository", "Branch", "Working tree", "Sync", "Upstream", "Origin / remote", "Last commit", "Stashes", "Backfill", "Path"
         ])
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -361,6 +471,7 @@ class GitDashboard(QMainWindow):
         hdr.setSectionResizeMode(self.COL_REMOTE, QHeaderView.Stretch)
         hdr.setSectionResizeMode(self.COL_LAST, QHeaderView.Stretch)
         hdr.setSectionResizeMode(self.COL_STASH, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(self.COL_BACKFILL, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(self.COL_PATH, QHeaderView.Stretch)
 
         splitter.addWidget(self.table)
@@ -449,16 +560,20 @@ class GitDashboard(QMainWindow):
 
     @Slot(object)
     def add_repo(self, info: RepoInfo):
-        key = str(info.path)
-        self.repo_infos[key] = info
         row = self.table.rowCount()
         self.table.insertRow(row)
+        self._fill_row(row, info, new=True)
 
-        chk = QTableWidgetItem()
-        chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-        chk.setCheckState(Qt.Checked)
-        chk.setData(Qt.UserRole, key)
-        self.table.setItem(row, self.COL_SELECT, chk)
+    def _fill_row(self, row: int, info: RepoInfo, new: bool = False):
+        key = str(info.path)
+        self.repo_infos[key] = info
+
+        if new:
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            chk.setCheckState(Qt.Checked)
+            chk.setData(Qt.UserRole, key)
+            self.table.setItem(row, self.COL_SELECT, chk)
 
         def put(col: int, text: str, tooltip: str = ""):
             item = QTableWidgetItem(text)
@@ -468,7 +583,7 @@ class GitDashboard(QMainWindow):
             self.table.setItem(row, col, item)
             return item
 
-        put(self.COL_REPO, info.name)
+        put(self.COL_REPO, self._display_name(key, info.name))
         put(self.COL_BRANCH, info.branch)
         status_item = put(self.COL_STATUS, info.status_text, info.error)
         put(self.COL_SYNC, info.sync_text)
@@ -479,6 +594,13 @@ class GitDashboard(QMainWindow):
             last = f"{info.last_commit_date} · {last}"
         put(self.COL_LAST, last or "—")
         put(self.COL_STASH, str(info.stash_count))
+        bf_item = put(self.COL_BACKFILL, info.backfill or "—", info.backfill_detail)
+        if info.backfill == "Installed":
+            bf_item.setForeground(QColor("#16803a"))
+        elif info.backfill in ("Configured", "Logs only", "Disabled"):
+            bf_item.setForeground(QColor("#d97706"))
+        else:
+            bf_item.setForeground(QColor("#888888"))
         put(self.COL_PATH, str(info.path))
 
         if info.error:
@@ -499,6 +621,99 @@ class GitDashboard(QMainWindow):
         elif info.ahead:
             sync_item.setForeground(QColor("#7b1fa2"))
 
+    # ---- single-row refresh with a small animation ----
+
+    def _display_name(self, key: str, name: str) -> str:
+        if self.busy.get(key):
+            return f"{self.spinner_frames[self.spinner_index]} {name}"
+        return name
+
+    def _row_for(self, key: str) -> int:
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, self.COL_SELECT)
+            if item and item.data(Qt.UserRole) == key:
+                return row
+        return -1
+
+    def _set_busy(self, key: str, delta: int):
+        count = max(0, self.busy.get(key, 0) + delta)
+        if count:
+            self.busy[key] = count
+            if not self.spinner_timer.isActive():
+                self.spinner_timer.start()
+        else:
+            self.busy.pop(key, None)
+            if not self.busy:
+                self.spinner_timer.stop()
+            self._show_name(key)
+
+    def _show_name(self, key: str):
+        row = self._row_for(key)
+        info = self.repo_infos.get(key)
+        item = self.table.item(row, self.COL_REPO) if row >= 0 else None
+        if item and info:
+            # Block model signals so the text change does not trigger a re-sort of the table.
+            model = self.table.model()
+            model.blockSignals(True)
+            item.setText(self._display_name(key, info.name))
+            model.blockSignals(False)
+            self.table.viewport().update()
+
+    def _tick_spinner(self):
+        self.spinner_index = (self.spinner_index + 1) % len(self.spinner_frames)
+        for key in list(self.busy):
+            self._show_name(key)
+
+    def reload_one(self, repo: Path):
+        """Re-inspect a single repository and update only its row."""
+        key = str(repo)
+        self._set_busy(key, +1)
+        worker = InspectWorker(repo, fetch=self.fetch_on_refresh.isChecked())
+        worker.signals.result.connect(self.update_repo)
+        worker.signals.done.connect(self.inspect_done)
+        self.pool.start(worker)
+
+    @Slot(object)
+    def inspect_done(self, repo: Path):
+        self._set_busy(str(repo), -1)
+
+    @Slot(object)
+    def update_repo(self, info: RepoInfo):
+        key = str(info.path)
+        # Sorting off while rewriting cells so the row does not jump around mid-update.
+        self.table.setSortingEnabled(False)
+        row = self._row_for(key)
+        if row < 0:
+            self.add_repo(info)
+        else:
+            self._fill_row(row, info)
+        self.table.setSortingEnabled(True)
+        self._update_summary()
+        self._flash_row(key)
+
+    def _flash_row(self, key: str, step: int = 0):
+        steps = 8
+        row = self._row_for(key)
+        if row < 0:
+            return
+        alpha = int(150 * (1 - step / steps))
+        for col in range(self.table.columnCount()):
+            item = self.table.item(row, col)
+            if item:
+                item.setBackground(QColor(76, 175, 80, alpha) if step < steps else QBrush())
+        if step < steps:
+            QTimer.singleShot(60, lambda: self._flash_row(key, step + 1))
+
+    def _update_summary(self):
+        infos = list(self.repo_infos.values())
+        dirty = sum(1 for i in infos if i.dirty)
+        conflicts = sum(1 for i in infos if i.conflicts)
+        behind = sum(1 for i in infos if i.behind)
+        no_upstream = sum(1 for i in infos if not i.tracking and not i.error)
+        self.summary.setText(
+            f"{len(infos)} repos · {dirty} dirty · {behind} behind · {conflicts} conflicts · {no_upstream} no upstream"
+        )
+
     @staticmethod
     def _bold_font(font: QFont) -> QFont:
         f = QFont(font)
@@ -510,14 +725,7 @@ class GitDashboard(QMainWindow):
         self.table.setSortingEnabled(True)
         self.progress.setRange(0, 1)
         self.progress.setValue(1)
-        infos = list(self.repo_infos.values())
-        dirty = sum(1 for i in infos if i.dirty)
-        conflicts = sum(1 for i in infos if i.conflicts)
-        behind = sum(1 for i in infos if i.behind)
-        no_upstream = sum(1 for i in infos if not i.tracking and not i.error)
-        self.summary.setText(
-            f"{len(infos)} repos · {dirty} dirty · {behind} behind · {conflicts} conflicts · {no_upstream} no upstream"
-        )
+        self._update_summary()
         self.status.setText("Ready")
 
     def set_all_checks(self, checked: bool):
@@ -611,13 +819,93 @@ class GitDashboard(QMainWindow):
         for info in eligible:
             self.start_command(info.path, args, "Pull")
 
+    def run_command_selected(self):
+        command = self.cmd_input.text().strip()
+        if not command:
+            return
+        infos = [i for i in self.checked_infos() if not i.error]
+        if not infos:
+            QMessageBox.information(self, APP_NAME, "No repositories are checked.")
+            return
+        reply = QMessageBox.question(
+            self,
+            "Run command",
+            f"Run in {len(infos)} repositories?\n\n$ {command}",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        for info in infos:
+            self.pending_commands += 1
+            self.progress.setRange(0, 0)
+            worker = ShellWorker(info.path, command)
+            worker.signals.message.connect(self.status.setText)
+            worker.signals.result.connect(self.shell_result)
+            self._set_busy(str(info.path), +1)
+            worker.signals.done.connect(self.command_finished)
+            self.pool.start(worker)
+
+    @Slot(object)
+    def shell_result(self, payload):
+        repo, command, code, out, err = payload
+        self.append_log(f"\n[{repo.name}] $ {command}\nexit={code}")
+        if out:
+            self.append_log(out)
+            if code == 0 and command.endswith(" digest"):
+                QApplication.clipboard().setText(out)
+                self.append_log("(digest copied to clipboard)")
+        if err:
+            self.append_log(err)
+
+    @staticmethod
+    def find_backfill() -> Optional[str]:
+        # GUI launches often lack ~/.local/bin (pipx) on PATH, so look there too.
+        extra = os.pathsep.join(str(Path.home() / d) for d in (".local/bin", "bin")) + os.pathsep + "/opt/homebrew/bin" + os.pathsep + "/usr/local/bin"
+        return shutil.which("backfill") or shutil.which("backfill", path=extra)
+
+    def run_backfill(self, info: RepoInfo, sub: str):
+        exe = self.find_backfill()
+        if not exe:
+            QMessageBox.warning(
+                self, APP_NAME,
+                "The backfill command was not found.\nInstall it first, e.g. pipx install git+https://github.com/focsd/backfill",
+            )
+            return
+        confirm = {
+            "install": (
+                "This hooks Claude Code and Codex machine-wide (settings are backed up) "
+                "and imports this project's existing history."
+            ),
+            "off": "This stops session logging for this project (existing logs are kept).",
+        }.get(sub)
+        if confirm:
+            reply = QMessageBox.question(
+                self,
+                f"backfill {sub}",
+                f"Run `backfill {sub}` in {info.name}?\n\n{confirm}",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+        self.pending_commands += 1
+        self.progress.setRange(0, 0)
+        worker = ShellWorker(info.path, f"{shlex.quote(exe)} {sub}")
+        worker.signals.message.connect(self.status.setText)
+        worker.signals.result.connect(self.shell_result)
+        self._set_busy(str(info.path), +1)
+        worker.signals.done.connect(self.command_finished)
+        self.pool.start(worker)
+
     def start_command(self, repo: Path, args: list[str], label: str):
         self.pending_commands += 1
         self.progress.setRange(0, 0)
         worker = CommandWorker(repo, args, label)
         worker.signals.message.connect(self.status.setText)
         worker.signals.result.connect(self.command_result)
-        worker.signals.finished.connect(self.command_finished)
+        self._set_busy(str(repo), +1)
+        worker.signals.done.connect(self.command_finished)
         self.pool.start(worker)
 
     @Slot(object)
@@ -630,12 +918,15 @@ class GitDashboard(QMainWindow):
         if err:
             self.append_log(err)
 
-    @Slot()
-    def command_finished(self):
+    @Slot(object)
+    def command_finished(self, repo: Path):
         self.pending_commands = max(0, self.pending_commands - 1)
+        self._set_busy(str(repo), -1)
+        self.reload_one(repo)
         if self.pending_commands == 0:
-            self.status.setText("Git operations finished; refreshing status…")
-            self.refresh()
+            self.progress.setRange(0, 1)
+            self.progress.setValue(1)
+            self.status.setText("Ready")
 
     def double_click_row(self, row: int, _col: int):
         item = self.table.item(row, self.COL_REPO)
@@ -682,6 +973,21 @@ class GitDashboard(QMainWindow):
         status.triggered.connect(lambda: self.start_command(info.path, ["status", "--short", "--branch"], "Status"))
         menu.addAction(status)
 
+        bf_menu = menu.addMenu("Backfill")
+        for group in (
+            ("install", "init", "on", "off"),
+            ("status", "doctor", "summary", "recap", "digest", "audit"),
+            ("sync",),
+        ):
+            if group is not BACKFILL_MENU_FIRST:
+                bf_menu.addSeparator()
+            for sub in group:
+                act = QAction(f"backfill {sub}", self)
+                if sub == "digest":
+                    act.setToolTip("Also copies the digest to the clipboard")
+                act.triggered.connect(lambda _checked=False, sub=sub: self.run_backfill(info, sub))
+                bf_menu.addAction(act)
+
         stash_list = QAction("Show stashes", self)
         stash_list.triggered.connect(lambda: self.start_command(info.path, ["stash", "list"], "Stashes"))
         menu.addAction(stash_list)
@@ -689,10 +995,7 @@ class GitDashboard(QMainWindow):
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def refresh_one(self, repo: Path):
-        info = inspect_repo(repo, fetch=self.fetch_on_refresh.isChecked())
-        self.repo_infos[str(repo)] = info
-        # Simpler and safer than trying to update a sorted row in place.
-        self.refresh()
+        self.reload_one(repo)
 
     def open_terminal(self, path: Path):
         try:
