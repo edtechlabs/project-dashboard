@@ -66,6 +66,23 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\run-windows.ps1
 ```
 
+## Search git history (CLI)
+
+`git_search.py` searches commit history in one repo or across every repo under a folder. It uses only the Python standard library, so it doesn't need PySide6.
+
+```bash
+python git_search.py "fix login"                    # commit messages in the current repo
+python git_search.py "fix login" -r ~/dev           # every repo under ~/dev
+python git_search.py "API_KEY" --content            # commits that added/removed that text
+python git_search.py "def [a-z_]+_handler" -c -E     # regex over code changes
+python git_search.py "refactor" -a alice --since 2025-01-01 -f -- src/
+python git_search.py "timeout" --all-branches -n 20 --json
+```
+
+Options: `-r/--root`, `-d/--depth`, `-c/--content`, `-E/--regex`, `-i/--ignore-case`, `-a/--author`, `--since`, `--until`, `--all-branches`, `-n/--max-count` (per repo), `-f/--files`, `--json`.
+
+Exit codes: `0` matches found, `1` no matches, `2` error. Full reference with examples: [docs/git-search.md](docs/git-search.md).
+
 ## Requirements
 
 - Python 3.10+
