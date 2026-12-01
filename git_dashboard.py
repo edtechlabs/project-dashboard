@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-BACKFILL_MENU_FIRST = ("install", "init", "on", "off")
+BACKFILL_MENU_FIRST = ("init", "init+sync", "on", "off")
 
 APP_NAME = "Git Project Dashboard"
 ORG_NAME = "Focsd"
@@ -873,10 +873,6 @@ class GitDashboard(QMainWindow):
             )
             return
         confirm = {
-            "install": (
-                "This hooks Claude Code and Codex machine-wide (settings are backed up) "
-                "and imports this project's existing history."
-            ),
             "off": "This stops session logging for this project (existing logs are kept).",
         }.get(sub)
         if confirm:
@@ -891,7 +887,9 @@ class GitDashboard(QMainWindow):
                 return
         self.pending_commands += 1
         self.progress.setRange(0, 0)
-        worker = ShellWorker(info.path, f"{shlex.quote(exe)} {sub}")
+        # "init+sync" runs both commands one after the other; stop if the first fails.
+        command = " && ".join(f"{shlex.quote(exe)} {part}" for part in sub.split("+"))
+        worker = ShellWorker(info.path, command)
         worker.signals.message.connect(self.status.setText)
         worker.signals.result.connect(self.shell_result)
         self._set_busy(str(info.path), +1)
@@ -975,14 +973,15 @@ class GitDashboard(QMainWindow):
 
         bf_menu = menu.addMenu("Backfill")
         for group in (
-            ("install", "init", "on", "off"),
+            ("init", "init+sync", "on", "off"),
             ("status", "doctor", "summary", "recap", "digest", "audit"),
             ("sync",),
         ):
             if group is not BACKFILL_MENU_FIRST:
                 bf_menu.addSeparator()
             for sub in group:
-                act = QAction(f"backfill {sub}", self)
+                # "&&" shows as a literal "&" in a Qt menu label
+                act = QAction("backfill init && sync" if sub == "init+sync" else f"backfill {sub}", self)
                 if sub == "digest":
                     act.setToolTip("Also copies the digest to the clipboard")
                 act.triggered.connect(lambda _checked=False, sub=sub: self.run_backfill(info, sub))
