@@ -888,7 +888,9 @@ class GitDashboard(QMainWindow):
         self.pending_commands += 1
         self.progress.setRange(0, 0)
         # "init+sync" runs both commands one after the other; stop if the first fails.
-        command = " && ".join(f"{shlex.quote(exe)} {part}" for part in sub.split("+"))
+        # shell=True uses cmd.exe on Windows, which does not understand shlex's single quotes.
+        quoted = subprocess.list2cmdline([exe]) if os.name == "nt" else shlex.quote(exe)
+        command = " && ".join(f"{quoted} {part}" for part in sub.split("+"))
         worker = ShellWorker(info.path, command)
         worker.signals.message.connect(self.status.setText)
         worker.signals.result.connect(self.shell_result)
