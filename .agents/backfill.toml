@@ -1,0 +1,30 @@
+# backfill project config - committed with the repo, read by every session started inside it.
+# Docs: run `backfill config` to see the settings in effect.
+
+enabled = true                   # false = log nothing for this project
+agents = ["claude", "codex"]     # which agents to log here
+
+[logs]
+claude_dir = ".claude-logs"      # relative to this project; the folder ignores itself in git
+codex_dir  = ".codex-logs"
+layout = "flat"                  # flat | monthly (monthly: journals, histories and transcripts go into YYYY-MM/ folders)
+
+[capture]
+preset = "standard"              # minimal | standard | everything; keys below override the preset
+transcripts = "raw"              # raw | redacted | off   (redacted: secrets removed from the transcript copy too)
+# codex_profile = "standard"     # minimal | standard | full
+# scratchpad = "manifest"        # off | manifest | copy   (Claude scratchpad files, Codex generated images)
+# exclude_tools = ["Read"]       # leave the output of these tools out of the history and journal
+# session_max_mb = 0             # cap on one session's readable history; 0 = no cap
+
+[redact]
+enabled = true                   # strip API keys, tokens, private keys and passwords from logs
+extra_patterns = []              # extra regexes, e.g. ["ACME-[0-9]{8}"]
+
+[retention]
+days = 0                         # `backfill retain` removes journals older than this; 0 keeps everything
+
+[context]
+announce = true                  # tell the agent at session start where earlier sessions are kept
+resume = false                   # also hand it a short digest of the previous session
+notes = ""                       # extra line(s) added to the session-start context
