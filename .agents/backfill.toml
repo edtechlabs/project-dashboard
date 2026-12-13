@@ -26,5 +26,5 @@ days = 0                         # `backfill retain` removes journals older than
 
 [context]
 announce = true                  # tell the agent at session start where earlier sessions are kept
-resume = false                   # also hand it a short digest of the previous session
+resume = true                 # also hand it a short digest of the previous session
 notes = ""                       # extra line(s) added to the session-start context
