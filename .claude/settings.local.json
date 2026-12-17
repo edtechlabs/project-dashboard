@@ -1,0 +1,9 @@
+{
+  "autoMemoryDirectory": "D:\\git-project-dashboard\\.agents\\memory",
+  "permissions": {
+    "deny": [
+      "Edit(/.claude-logs/**)",
+      "Edit(/.codex-logs/**)"
+    ]
+  }
+}
